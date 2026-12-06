@@ -8,10 +8,10 @@ main: "arsenal.ArsenalMain"
 
 description: "A mindustry mod which allow customize player's unit via using existing contents."
 
-version: 1.03
+version: "1.16.3"
 
-minGameVersion: 158
+minGameVersion: 160.6
 
-hidden: true
+hidden: false
 
 java: true
