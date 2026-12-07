@@ -7,6 +7,7 @@ import mindustry.entities.pattern.ShootMulti;
 import mindustry.entities.pattern.ShootPattern;
 import mindustry.type.UnitType;
 import mindustry.type.Weapon;
+import mindustry.type.weapons.PointDefenseWeapon;
 import mindustry.type.weapons.RepairBeamWeapon;
 
 import java.lang.reflect.Field;
@@ -36,6 +37,9 @@ final class WeaponOutput {
             double output;
             if(weapon instanceof RepairBeamWeapon repair) {
                 output = (positive(repair.repairSpeed) + positive(repair.fractionRepairSpeed) * targetHealth / 100d) * ticks;
+            } else if(weapon instanceof PointDefenseWeapon) {
+                // Interception only applies while there are incoming projectiles.
+                output = 0.15d * positive(weapon.bullet.damage) * ticks / Math.max(1d, positive(weapon.reload));
             } else {
                 double duration = weapon.alwaysContinuous ? Math.max(positive(weapon.bullet.lifetime), ticks * 3d)
                     : positive(weapon.bullet.lifetime);
@@ -44,7 +48,7 @@ final class WeaponOutput {
                 if(weapon.continuous) cycle = Math.max(cycle, duration + positive(weapon.shoot.firstShotDelay));
                 output = Math.max(volley * ticks / cycle, volley / 3d);
             }
-            double range = weapon instanceof RepairBeamWeapon ? positive(weapon.range()) : positive(weapon.bullet.range);
+            double range = positive(weapon.range());
             return (float)Math.max(1d, Math.min(limit, output * (1d + 0.5d * Math.min(1d, range / 320d))));
         });
     }
@@ -98,8 +102,7 @@ final class WeaponOutput {
                     || bullet instanceof RailBulletType || bullet instanceof ContinuousBulletType
                     || bullet instanceof PointLaserBulletType;
                 boolean directHit = bullet.collides || line || bullet instanceof LightningBulletType
-                    || bullet instanceof SapBulletType || bullet instanceof PointBulletType
-                    || (mod.custom && !(bullet instanceof ExplosionBulletType));
+                    || bullet instanceof SapBulletType || bullet instanceof PointBulletType;
                 double hits = 1d;
                 if(bullet.pierce || bullet.pierceBuilding || line) {
                     double targets = bullet.pierceCap > 0 ? Math.min(4, bullet.pierceCap) : 4d;
@@ -211,16 +214,17 @@ final class WeaponOutput {
             * (0.6d + Math.min(1d, length / 24d));
     }
 
-    /** Class metadata is discovered once. Mods can expose arsenalDamage(float ticks) for scripted damage. */
+    /**
+     * A public arsenalDamage(float lifetimeTicks) can provide total expected damage per projectile,
+     * including scripted effects. A negative value uses the standard estimate instead.
+     */
     private static final class Extension {
-        final boolean custom;
         final Seq<Field> damage = new Seq<>(), projectiles = new Seq<>();
         Field interval, radius;
         Method declaration;
 
         Extension(Class<?> type) {
-            custom = !type.getName().startsWith("mindustry.");
-            if(!custom) return;
+            if(type.getName().startsWith("mindustry.")) return;
             try {
                 declaration = type.getMethod("arsenalDamage", float.class);
                 declaration.setAccessible(true);

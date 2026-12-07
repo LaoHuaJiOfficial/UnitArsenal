@@ -15,6 +15,7 @@ import mindustry.io.SaveFileReader.CustomChunk;
 import mindustry.io.SaveVersion;
 import mindustry.type.UnitType;
 import mindustry.type.Weapon;
+import mindustry.world.blocks.storage.CoreBlock.CoreBuild;
 
 import java.io.DataInput;
 import java.io.DataOutput;
@@ -77,6 +78,16 @@ public final class WeaponResearch {
         return research.done ? 1f : Math.min(0.99f, Mathf.clamp(1f - research.remaining / research.duration));
     }
 
+    public static float remaining(Team team, UnitType type, int weapon) {
+        Research research = lookup(team, type, weapon);
+        return research == null ? RefitEconomy.researchTime(type, team) : research.remaining;
+    }
+
+    public static CoreBuild paymentCore(Player sender) {
+        var core = sender.unit() == null ? sender.team().core() : sender.unit().closestCore();
+        return core != null && core.team == sender.team() ? core : null;
+    }
+
     public static void request(UnitType type, int weapon) {
         if(net.client()) Call.serverPacketReliable(requestPacket, type.name + "\t" + weapon);
         else purchase(player, type, weapon);
@@ -91,8 +102,8 @@ public final class WeaponResearch {
             return;
         }
         if(status != Status.locked) return;
-        var core = sender.unit() == null ? team.core() : sender.unit().closestCore();
-        if(core == null || core.team != team) {
+        var core = paymentCore(sender);
+        if(core == null) {
             Refit.reject(sender, "arsenal.no-core");
             return;
         }

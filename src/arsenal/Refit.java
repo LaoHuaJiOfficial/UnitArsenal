@@ -4,6 +4,7 @@ import arc.Core;
 import arc.Events;
 import arc.func.Boolc;
 import arc.math.Mathf;
+import arc.struct.IntIntMap;
 import arc.struct.IntMap;
 import arc.struct.IntSet;
 import arc.struct.ObjectMap;
@@ -29,9 +30,11 @@ import mindustry.world.blocks.storage.CoreBlock.CoreBuild;
 import mindustry.world.modules.ItemModule;
 
 import java.io.DataInput;
+import java.io.DataInputStream;
 import java.io.DataOutput;
 import java.io.IOException;
 import java.util.Arrays;
+import java.util.Objects;
 
 import static mindustry.Vars.*;
 
@@ -39,6 +42,7 @@ import static mindustry.Vars.*;
 public final class Refit {
     private static final float legacyDuration = 180f;
     private static final int stripAll = -1, stripOriginals = -2, removedWeapon = -1;
+    private static final int saveVersionWithWeaponKeys = -6, backupVersionWithWeaponKeys = -2;
 
     public static final int maxBatchUnits = 256;
     private static final String requestPacket = "unit-arsenal-refit-request-v7";
@@ -53,6 +57,7 @@ public final class Refit {
     private static final IntMap<Boolc> pendingBatches = new IntMap<>();
     private static final IntMap<ItemSeq> pendingRefunds = new IntMap<>();
     private static int batchSequence, nextOrder, clientOrder;
+    private static boolean readRefitChunk;
     private static StatusEffect refitting;
     private static final Weapon emptyMount = new Weapon() {
         {
@@ -115,28 +120,29 @@ public final class Refit {
         final float work;
 
         PricedEdit(Replacement edit, UnitType hull, boolean free) {
-            change = new Change(edit.slot, edit.source.name, edit.weapon);
             weapon = edit.source.weapons.get(edit.weapon);
+            change = new Change(edit.slot, edit.source.name, edit.weapon, weaponKey(weapon), false, 0f, 0f, false, -1);
             cost = free ? ItemStack.empty : RefitEconomy.installCost(edit.source, edit.weapon);
-            work = free ? 0f : RefitEconomy.mountTime(hull, edit.source);
+            work = free ? 0f : RefitEconomy.mountTime(hull, edit.source, edit.weapon);
         }
     }
 
     private static class Change {
         final int slot, weapon;
-        final String source;
+        final String source, key;
         final boolean placed, flipped;
         final float x, y;
         final int group;
 
         Change(int slot, String source, int weapon) {
-            this(slot, source, weapon, false, 0f, 0f, false, -1);
+            this(slot, source, weapon, "", false, 0f, 0f, false, -1);
         }
 
-        Change(int slot, String source, int weapon, boolean placed, float x, float y, boolean flipped, int group) {
+        Change(int slot, String source, int weapon, String key, boolean placed, float x, float y, boolean flipped, int group) {
             this.slot = slot;
             this.source = source;
             this.weapon = weapon;
+            this.key = key;
             this.placed = placed;
             this.x = x;
             this.y = y;
@@ -146,6 +152,10 @@ public final class Refit {
 
         boolean removed() {
             return !placed && source.isEmpty() && weapon == removedWeapon;
+        }
+
+        Change withPlacement(int slot, int group) {
+            return new Change(slot, source, weapon, key, placed, x, y, flipped, group);
         }
     }
 
@@ -241,6 +251,14 @@ public final class Refit {
         Events.run(Trigger.beforeGameUpdate, Refit::beforeUpdate);
         Events.run(Trigger.afterGameUpdate, Refit::afterUpdate);
         registerSaveChunk();
+        Events.on(SaveWriteEvent.class, event -> {
+            if(!net.client() && !loadouts.isEmpty()) LoadoutBackup.write(Refit::writeLoadoutBackup);
+        });
+        Events.on(SaveLoadEvent.class, event -> {
+            if(event.isMap || net.client()) return;
+            if(readRefitChunk) LoadoutBackup.remove();
+            else LoadoutBackup.read(Refit::readLoadoutBackup);
+        });
     }
 
     private static void clear() {
@@ -252,6 +270,7 @@ public final class Refit {
         pendingBatches.clear();
         pendingRefunds.clear();
         clientOrder = nextOrder = 0;
+        readRefitChunk = false;
     }
 
     public static float progress(Unit unit) {
@@ -363,9 +382,11 @@ public final class Refit {
             return;
         }
         if(jobs.containsKey(id)) return;
-        boolean flip = source.weapons.get(weapon).flipSprite;
-        remember(unit, new Change(expected, sourceName, weapon, true, x, y, flip, expected));
-        if(count == 2) remember(unit, new Change(expected + 1, sourceName, weapon, true, -x, y, !flip, expected));
+        Weapon selected = source.weapons.get(weapon);
+        String key = weaponKey(selected);
+        boolean flip = selected.flipSprite;
+        remember(unit, new Change(expected, sourceName, weapon, key, true, x, y, flip, expected));
+        if(count == 2) remember(unit, new Change(expected + 1, sourceName, weapon, key, true, -x, y, !flip, expected));
     }
 
     private static void undo(Player sender, int id, int expected, String hull) {
@@ -670,7 +691,29 @@ public final class Refit {
     }
 
     public static boolean sameWeapon(Weapon installed, Weapon source) {
-        return installed.bullet == source.bullet && installed.name.equals(source.name);
+        return installed.bullet == source.bullet && Objects.equals(installed.name, source.name);
+    }
+
+    private static String weaponKey(Weapon weapon) {
+        // Sprite names can be shared by several guns on the same donor. Include the donor mount and side.
+        return Objects.toString(weapon.name, "") + "\n" + weapon.x + "\n" + weapon.y + "\n" + weapon.flipSprite;
+    }
+
+    private static Change resolveSavedWeapon(Change change) {
+        if(change.removed()) return change;
+        UnitType source = content.unit(change.source);
+        if(source == null) return null;
+
+        int index = change.weapon;
+        boolean atSavedIndex = index >= 0 && index < source.weapons.size && eligible(source.weapons.get(index));
+        if(change.key.isEmpty()) {
+            if(!atSavedIndex) return null;
+        } else if(!atSavedIndex || !change.key.equals(weaponKey(source.weapons.get(index)))) {
+            index = source.weapons.indexOf(weapon -> eligible(weapon) && change.key.equals(weaponKey(weapon)));
+            if(index < 0) return null;
+        }
+        return new Change(change.slot, change.source, index, weaponKey(source.weapons.get(index)),
+            change.placed, change.x, change.y, change.flipped, change.group);
     }
 
     private static void apply(Unit unit, Change change, Change partnerChange) {
@@ -934,7 +977,7 @@ public final class Refit {
     }
 
     private static Change parseChange(String[] values, int start) {
-        return new Change(Integer.parseInt(values[start]), values[start + 1], Integer.parseInt(values[start + 2]),
+        return new Change(Integer.parseInt(values[start]), values[start + 1], Integer.parseInt(values[start + 2]), "",
             Boolean.parseBoolean(values[start + 3]), Float.parseFloat(values[start + 4]), Float.parseFloat(values[start + 5]),
             Boolean.parseBoolean(values[start + 6]), Integer.parseInt(values[start + 7]));
     }
@@ -1015,6 +1058,74 @@ public final class Refit {
             if(installed) effects.finished(unit);
         }
     }
+
+    private static void writeLoadoutBackup(DataOutput out) throws IOException {
+        out.writeInt(backupVersionWithWeaponKeys);
+        for(var entry : loadouts) {
+            Unit unit = Groups.unit.getByID(entry.key);
+            if(unit == null || !unit.isValid() || entry.value.isEmpty()) continue;
+            out.writeInt(unit.id);
+            out.writeUTF(unit.type.name);
+            out.writeByte(unit.team.id);
+            out.writeInt(entry.value.size);
+            for(Change change : entry.value) writeChange(out, change);
+        }
+        out.writeInt(-1);
+    }
+
+    private static void readLoadoutBackup(DataInputStream in) throws IOException {
+        var restored = new IntMap<Seq<Change>>();
+        int unitId = in.readInt();
+        boolean hasWeaponKeys = unitId == backupVersionWithWeaponKeys;
+        if(hasWeaponKeys) unitId = in.readInt();
+        while(unitId != -1) {
+            Unit unit = Groups.unit.getByID(unitId);
+            String hull = in.readUTF();
+            int team = in.readUnsignedByte();
+            int slots = in.readInt();
+            if(slots < 0 || slots > 65536) throw new IOException("Invalid loadout size");
+            boolean matches = unit != null && !unit.dead && unit.type.name.equals(hull) && unit.team.id == team;
+            for(int slot = 0; slot < slots; slot++) {
+                Change change = readChange(in, true, hasWeaponKeys);
+                if(matches) restored.get(unitId, Seq::new).add(change);
+            }
+            unitId = in.readInt();
+        }
+        if(in.read() != -1) throw new IOException("Unexpected data after loadouts");
+
+        for(var entry : restored) {
+            Unit unit = Groups.unit.getByID(entry.key);
+            restoreLoadout(unit, entry.value);
+        }
+    }
+
+    private static void restoreLoadout(Unit unit, Seq<Change> saved) {
+        if(unit == null) return;
+        var changes = new Seq<Change>();
+        var placementGroups = new IntIntMap();
+        int stockMounts = unit.type.weapons.size;
+        for(Change entry : saved) {
+            Change change = resolveSavedWeapon(entry);
+            // The game has already initialized stock mounts, so skipping a missing replacement restores the stock gun.
+            if(change == null || change.slot < 0) continue;
+            if(change.placed) {
+                if(change.slot < stockMounts || change.group < stockMounts || change.group > change.slot
+                    || change.slot - change.group > 1 || change.slot >= 120) continue;
+                int slot = unit.mounts.length;
+                int group = placementGroups.get(change.group, slot);
+                change = change.withPlacement(slot, group);
+                if(!valid(unit, change)) continue;
+                placementGroups.put(entry.group, group);
+            } else if(!valid(unit, change)) continue;
+            apply(unit, change, findPartner(unit, change, changes));
+            changes.add(change);
+        }
+        if(changes.any()) {
+            loadouts.put(unit.id, changes);
+            synchronizedMounts.put(unit.id, unit.mounts);
+        }
+    }
+
     private static void registerSaveChunk() {
         SaveVersion.addCustomChunk("unit-arsenal-refits-v1", new CustomChunk() {
             @Override
@@ -1029,7 +1140,9 @@ public final class Refit {
 
             @Override
             public void write(DataOutput out) throws IOException {
-                out.writeInt(-5);
+                // The vanilla marker section has already been written.
+                LoadoutBackup.remove();
+                out.writeInt(saveVersionWithWeaponKeys);
                 out.writeInt(loadouts.size);
                 for(var entry : loadouts) {
                     out.writeInt(entry.key);
@@ -1059,7 +1172,8 @@ public final class Refit {
             @Override
             public void read(DataInput in) throws IOException {
                 int marker = in.readInt();
-                boolean variableTime = marker == -5;
+                boolean hasWeaponKeys = marker == saveVersionWithWeaponKeys;
+                boolean variableTime = hasWeaponKeys || marker == -5;
                 boolean cancelable = variableTime || marker == -4;
                 boolean batched = cancelable || marker == -3;
                 boolean placements = batched || marker == -2;
@@ -1067,15 +1181,11 @@ public final class Refit {
                 for(int i = 0; i < count; i++) {
                     Unit unit = Groups.unit.getByID(in.readInt());
                     int slots = in.readInt();
+                    Seq<Change> saved = new Seq<>();
                     for(int j = 0; j < slots; j++) {
-                        Change change = readChange(in, placements);
-                        if(unit != null && change.slot >= 0 && valid(unit, change)) {
-                            var changes = loadouts.get(unit.id, Seq::new);
-                            apply(unit, change, findPartner(unit, change, changes));
-                            changes.add(change);
-                            synchronizedMounts.put(unit.id, unit.mounts);
-                        }
+                        saved.add(readChange(in, placements, hasWeaponKeys));
                     }
+                    restoreLoadout(unit, saved);
                 }
                 int active = in.readInt();
                 for(int i = 0; i < active; i++) {
@@ -1083,8 +1193,8 @@ public final class Refit {
                     int slots = batched ? in.readInt() : 1;
                     Seq<Change> changes = new Seq<>();
                     for(int j = 0; j < slots; j++) {
-                        Change change = readChange(in, placements);
-                        if(unit != null && !change.placed && valid(unit, change)) changes.add(change);
+                        Change change = resolveSavedWeapon(readChange(in, placements, hasWeaponKeys));
+                        if(unit != null && change != null && !change.placed && valid(unit, change)) changes.add(change);
                     }
                     float remaining = in.readFloat();
                     float duration = variableTime ? in.readFloat() : legacyDuration;
@@ -1109,6 +1219,7 @@ public final class Refit {
                     int refunds = in.readInt();
                     for(int i = 0; i < refunds; i++) pendingRefunds.get(in.readInt(), ItemSeq::new).add(readItems(in));
                 }
+                readRefitChunk = true;
             }
         });
     }
@@ -1141,14 +1252,18 @@ public final class Refit {
         out.writeFloat(change.y);
         out.writeBoolean(change.flipped);
         out.writeInt(change.group);
+        out.writeUTF(change.key);
     }
 
-    private static Change readChange(DataInput in, boolean placements) throws IOException {
+    private static Change readChange(DataInput in, boolean placements, boolean hasWeaponKeys) throws IOException {
         int slot = in.readInt();
         String source = in.readUTF();
         int weapon = in.readInt();
         if(!placements) return new Change(slot, source, weapon);
-        return new Change(slot, source, weapon, in.readBoolean(), in.readFloat(), in.readFloat(),
-            in.readBoolean(), in.readInt());
+        boolean placed = in.readBoolean();
+        float x = in.readFloat(), y = in.readFloat();
+        boolean flipped = in.readBoolean();
+        int group = in.readInt();
+        return new Change(slot, source, weapon, hasWeaponKeys ? in.readUTF() : "", placed, x, y, flipped, group);
     }
 }

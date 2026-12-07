@@ -34,6 +34,7 @@ import mindustry.mod.Mods.LoadedMod;
 import mindustry.type.ItemStack;
 import mindustry.type.UnitType;
 import mindustry.type.Weapon;
+import mindustry.type.weapons.PointDefenseWeapon;
 import mindustry.type.weapons.RepairBeamWeapon;
 import mindustry.ui.Styles;
 import mindustry.ui.Bar;
@@ -55,8 +56,19 @@ public class UnitCustomDialog extends BaseDialog {
     private LoadedMod sourceMod;
     private boolean allSources = true;
     private String query = "";
-    private int selectedWeapon = -1, columns;
-    private boolean narrow, browsing, shortScreen;
+    private int selectedWeapon = -1, expandedWeapon = -1, columns;
+    private enum Page {
+        preview("arsenal.preview-tab"), mounts("arsenal.mounts-tab"), units("arsenal.unit-library"), weapons("arsenal.weapons-tab");
+
+        final String title;
+
+        Page(String title) {
+            this.title = "@" + title;
+        }
+    }
+
+    private Page page = Page.preview;
+    private boolean narrow;
     private int mountCount;
     private UnitCustomLayout canvas;
     private final Table library = new Table().top().left();
@@ -146,7 +158,8 @@ public class UnitCustomDialog extends BaseDialog {
         allSources = true;
         query = "";
         selectedWeapon = -1;
-        browsing = false;
+        expandedWeapon = -1;
+        page = Page.preview;
         libraryScroll = weaponScroll = null;
         Seq<Unit> group = groups.get(hull);
         selectTargets(hull, Refit.sandbox() && group.size == 1 && group.first() == player.unit());
@@ -190,6 +203,10 @@ public class UnitCustomDialog extends BaseDialog {
         return selection.contains(index);
     }
 
+    void toggleMount(int index) {
+        if(!selection.remove(index)) selection.add(index);
+    }
+
     Weapon proposedWeapon(int index) {
         Refit.Replacement edit = edits == null ? null : edits.get(index);
         return edit == null ? null : edit.source.weapons.get(edit.weapon);
@@ -211,65 +228,73 @@ public class UnitCustomDialog extends BaseDialog {
         float scale = Scl.scl(1f);
         float width = Core.scene.getWidth() / scale - 22f;
         narrow = mobile || width < 880f;
-        boolean portrait = narrow && width < 550f;
         float height = Core.scene.getHeight() / scale - 72f;
-        shortScreen = narrow && !portrait && height < 485f;
         float catalogWidth = narrow ? width : Mathf.clamp(width * 0.35f, 320f, 740f);
-        float libraryWidth = shortScreen ? Mathf.clamp(width * 0.40f, 230f, 390f) : catalogWidth;
-        float mountWidth = placing ? 0f : portrait ? width : narrow ? 218f : Mathf.clamp(width * 0.17f, 198f, 310f);
-        float editorWidth = portrait ? width : width - mountWidth - (placing ? 0f : 8f)
-            - (narrow ? 0f : catalogWidth + 8f);
-        columns = Math.max(1, (int)((libraryWidth - 24f) / (tileSize + 2f * tilePadding)));
-        float footerHeight = placing || Refit.sandbox() ? 66f : 104f;
-        float bodyHeight = Math.max(142f, height - footerHeight - 57f - (narrow && !shortScreen ? 51f : 0f));
-        float editorHeight = portrait && !placing ? bodyHeight * 0.52f : bodyHeight;
+        float mountWidth = Mathf.clamp(width * 0.17f, 198f, 310f);
+        float editorWidth = width - catalogWidth - 8f - (placing ? 0f : mountWidth + 8f);
+        columns = Math.max(1, (int)((catalogWidth - 24f) / (tileSize + 2f * tilePadding)));
+        boolean showFooter = !narrow || page == Page.preview || page == Page.mounts;
+        float footerHeight = showFooter ? (placing || Refit.sandbox() ? 66f : 104f) : 0f;
+        float bodyHeight = Math.max(142f, height - footerHeight - 57f - (narrow ? 49f : 0f));
 
         float libraryPosition = libraryScroll == null ? 0f : libraryScroll.getScrollY();
         float weaponPosition = weaponScroll == null ? 0f : weaponScroll.getScrollY();
         cont.clear();
         targetPanel = targetBar(width);
         cont.add(targetPanel).width(width).height(51f).padBottom(6f).row();
-        if(narrow && !shortScreen) {
+        if(narrow) {
             cont.table(this::pageTabs).width(width).padBottom(6f).row();
         }
-        mountPanel = previewPanel = unitPanel = weaponPanel = null;
+        mountPanel = previewPanel = unitPanel = weaponPanel = footerPanel = null;
         canvas = null;
-        if(narrow && browsing) {
-            cont.add(catalog(bodyHeight, libraryWidth)).width(width).height(bodyHeight).row();
+        if(narrow) {
+            Table panel = switch(page) {
+                case preview -> previewPanel = editor();
+                case mounts -> mountPanel = mountPane();
+                case units -> unitPanel = unitLibrary(bodyHeight, true);
+                case weapons -> weaponPanel = weaponList();
+            };
+            cont.add(panel).width(width).height(bodyHeight).row();
         } else {
             cont.table(body -> {
                 mountPanel = placing ? null : mountPane();
                 previewPanel = editor();
-                if(!placing && !portrait) body.add(mountPanel).width(mountWidth).height(bodyHeight).padRight(8f);
-                body.add(previewPanel).width(editorWidth).height(editorHeight);
-                if(portrait && !placing) {
-                    body.row();
-                    body.add(mountPanel).width(width).height(bodyHeight - editorHeight - 6f).padTop(6f);
-                }
-                if(!narrow) body.add(catalog(bodyHeight, libraryWidth)).width(catalogWidth).height(bodyHeight).padLeft(8f);
+                if(mountPanel != null) body.add(mountPanel).width(mountWidth).height(bodyHeight).padRight(8f);
+                body.add(previewPanel).width(editorWidth).height(bodyHeight);
+                var catalog = new Table();
+                unitPanel = unitLibrary(bodyHeight, false);
+                weaponPanel = weaponList();
+                catalog.add(unitPanel).growX().padBottom(9f).row();
+                catalog.add(weaponPanel).grow();
+                body.add(catalog).width(catalogWidth).height(bodyHeight).padLeft(8f);
             }).width(width).row();
         }
-        footer(width, narrow);
+        if(showFooter) footer(width, narrow);
         if(mountPanel != null) rebuildMounts();
         refreshQuote();
-        if(weaponPanel != null) {
+        if(unitPanel != null) {
             rebuildLibrary();
-            rebuildWeapons();
             libraryScroll.setScrollY(libraryPosition);
+        }
+        if(weaponPanel != null) {
+            rebuildWeapons();
             weaponScroll.setScrollY(weaponPosition);
         }
     }
 
     private void pageTabs(Table tabs) {
-        tabs.button("@arsenal.preview", Styles.flatTogglet, () -> showPage(false))
-            .checked(button -> !browsing).growX().height(45f).padRight(4f).get().getLabel().setFontScale(detailScale);
-        tabs.button("@arsenal.weapons", Styles.flatTogglet, () -> showPage(true))
-            .checked(button -> browsing).growX().height(45f).get().getLabel().setFontScale(detailScale);
+        for(Page tab : Page.values()) {
+            if(placing && tab == Page.mounts) continue;
+            var button = tabs.button(tab.title, Styles.flatTogglet, () -> showPage(tab))
+                .checked(current -> page == tab).uniformX().growX().minWidth(0f).height(43f).get();
+            button.getLabel().setEllipsis(true);
+            button.name = "arsenal-page-" + tab.name();
+        }
     }
 
-    private void showPage(boolean catalog) {
-        if(browsing == catalog) return;
-        browsing = catalog;
+    private void showPage(Page tab) {
+        if(page == tab) return;
+        page = tab;
         rebuild();
         revealPanels();
     }
@@ -291,14 +316,15 @@ public class UnitCustomDialog extends BaseDialog {
                 list.add(button).width(narrow ? 150f : 196f).height(42f).padRight(4f);
             }
         }).scrollY(false).grow();
-        if(shortScreen) bar.table(this::pageTabs).width(Math.min(306f, width * 0.43f)).padLeft(6f);
         if(Refit.sandbox() && targets.size == 1 && unit == player.unit()) {
             bar.button(placing ? "@arsenal.replace-mode" : "@arsenal.place-mode", Styles.flatBordert, () -> {
                 placing = !placing;
+                if(placing && page == Page.mounts) page = Page.preview;
                 rebuild();
                 revealPanels();
-            }).width(Math.min(134f, width * (shortScreen ? 0.23f : 0.42f))).height(42f).padLeft(6f);
+            }).width(Math.min(134f, width * 0.40f)).height(42f).padLeft(6f);
         }
+        if(narrow) bar.button(Icon.cancel, Styles.cleari, 21f, this::hide).size(43f).tooltip("@back");
         return bar;
     }
 
@@ -359,9 +385,7 @@ public class UnitCustomDialog extends BaseDialog {
             }
             row.image(Icon.ok).color(Pal.accent).size(18f).visible(() -> selected(index)).pad(0f, 7f, 0f, 5f);
             row.name = "arsenal-mount-" + index;
-            row.clicked(() -> {
-                if(!selection.remove(index)) selection.add(index);
-            });
+            row.clicked(() -> toggleMount(index));
             row.update(() -> row.setChecked(selected(index)));
             mountList.add(row).growX().height(51f).padBottom(5f).row();
         }
@@ -376,14 +400,13 @@ public class UnitCustomDialog extends BaseDialog {
         return editor;
     }
 
-    private Table catalog(float height, float libraryWidth) {
-        Table catalog = new Table().top();
-        unitPanel = new Table(Tex.pane).margin(8f).top();
-        unitPanel.table(filter -> {
+    private Table unitLibrary(float height, boolean fullPage) {
+        var panel = new Table(Tex.pane).margin(8f).top();
+        panel.table(filter -> {
             filter.label(this::filterName).fontScale(headingScale).growX().left().padLeft(9f).get().setEllipsis(true);
             filter.button(Icon.downOpen, Styles.cleari, 20f, this::showSources).size(44f).tooltip("@arsenal.sources");
         }).growX().height(42f).row();
-        unitPanel.table(search -> {
+        panel.table(search -> {
             search.image(Icon.zoomSmall).size(16f).color(Color.lightGray).pad(0f, 8f, 0f, 9f);
             search.field(query, value -> {
                 query = value;
@@ -393,26 +416,23 @@ public class UnitCustomDialog extends BaseDialog {
                 }
             }).growX().height(40f).padRight(4f).get().setMessageText(Core.bundle.get("arsenal.search"));
         }).growX().padBottom(5f).row();
-        var unitList = unitPanel.pane(Styles.smallPane, library).scrollX(false).growX();
-        if(shortScreen) {
-            unitList.growY().minHeight(0f);
-            catalog.add(unitPanel).width(libraryWidth).growY().padRight(8f);
-        } else {
-            unitList.height(Mathf.clamp(height * 0.25f, 42f, 180f));
-            catalog.add(unitPanel).growX().padBottom(9f).row();
-        }
+        var unitList = panel.pane(Styles.smallPane, library).scrollX(false).growX();
+        if(fullPage) unitList.growY().minHeight(0f);
+        else unitList.height(Mathf.clamp(height * 0.19f, 42f, 132f));
         libraryScroll = unitList.get();
+        return panel;
+    }
 
-        weaponPanel = new Table(Tex.pane).margin(8f).top();
-        weaponPanel.table(Styles.grayPanel, title -> {
+    private Table weaponList() {
+        var panel = new Table(Tex.pane).margin(8f).top();
+        panel.table(Styles.grayPanel, title -> {
             title.image(Icon.layers).size(17f).color(Pal.accent).pad(0f, 8f, 0f, 8f);
             title.label(() -> source == null ? Core.bundle.get("arsenal.weapons") : source.localizedName)
                 .fontScale(headingScale).growX().left().get().setEllipsis(true);
         }).growX().height(39f).padBottom(4f).row();
-        weaponScroll = weaponPanel.pane(Styles.smallPane, weapons).scrollX(false).grow()
+        weaponScroll = panel.pane(Styles.smallPane, weapons).scrollX(false).grow()
             .minHeight(0f).get();
-        catalog.add(weaponPanel).grow();
-        return catalog;
+        return panel;
     }
 
     private static boolean isDonor(UnitType type) {
@@ -455,6 +475,7 @@ public class UnitCustomDialog extends BaseDialog {
             allSources = all;
             if(source == null || !matchesFilter(source)) source = content.units().find(this::matchesFilter);
             selectedWeapon = -1;
+            expandedWeapon = -1;
             query = "";
             libraryScroll.setScrollYForce(0f);
             rebuild();
@@ -472,8 +493,7 @@ public class UnitCustomDialog extends BaseDialog {
             materials.pane(Styles.smallPane, billItems).scrollY(false).growX().height(30f);
         }).growX().padBottom(7f).tooltip("@arsenal.cost-rule").row();
         footer.table(actions -> {
-            if(stacked) actions.button(Icon.left, Styles.defaulti, 22f, this::hide).size(48f).tooltip("@back");
-            else actions.button("@back", Icon.left, this::hide).size(132f, 48f);
+            if(!stacked) actions.button("@back", Icon.left, this::hide).size(132f, 48f);
             if(placing) {
                 actions.button(Icon.flipX, Styles.squareTogglei, 24f, () -> mirror = !mirror)
                     .checked(button -> mirror).size(48f).padLeft(5f).tooltip("@arsenal.mirror");
@@ -607,8 +627,12 @@ public class UnitCustomDialog extends BaseDialog {
         ImageButton button = tile(table, unitIcon(type), 34f, type.localizedName, () -> {
             source = type;
             selectedWeapon = -1;
-            rebuildWeapons();
-            reveal(weaponPanel, 16f, 0f, 0f);
+            expandedWeapon = -1;
+            if(narrow) showPage(Page.weapons);
+            else {
+                rebuildWeapons();
+                reveal(weaponPanel, 16f, 0f, 0f);
+            }
             weaponScroll.setScrollYForce(0f);
         });
         button.name = "arsenal-unit-" + type.name;
@@ -644,7 +668,8 @@ public class UnitCustomDialog extends BaseDialog {
                         : Core.bundle.get("arsenal.repair-buildings");
                     stats = Core.bundle.format("arsenal.repair-stats", Strings.autoFixed(range, 1), targets);
                 } else {
-                    category = WeaponArt.laser(weapon) ? "arsenal.beam" : "arsenal.projectile";
+                    category = weapon instanceof PointDefenseWeapon ? "arsenal.point-defense"
+                        : WeaponArt.laser(weapon) ? "arsenal.beam" : "arsenal.projectile";
                     stats = Core.bundle.format("arsenal.weapon-stats", Strings.autoFixed(range, 1),
                         Strings.autoFixed(weapon.reload / 60f, 1));
                 }
@@ -652,7 +677,7 @@ public class UnitCustomDialog extends BaseDialog {
                     .minWidth(0f).growX().left().get().setEllipsis(true);
                 text.row();
                 text.add(stats).color(Color.lightGray).fontScale(detailScale).wrap().growX().left().padTop(3f);
-                if(!Refit.sandbox()) {
+                if(!Refit.sandbox() && compatible && expandedWeapon != index) {
                     var items = RefitEconomy.installCost(donor, index);
                     text.row();
                     text.table(cost -> {
@@ -666,15 +691,14 @@ public class UnitCustomDialog extends BaseDialog {
                         if(count < items.length) cost.add("+" + (items.length - count)).fontScale(detailScale).color(Color.lightGray);
                     }).left().padTop(3f);
                 }
-            }).growX().left().padRight(6f);
+            }).growX().minWidth(0f).left().padRight(6f);
             button.table(status -> {
                 var glyph = status.image(Icon.lock).size(19f).color(Pal.accent).get();
                 status.row();
                 status.label(() -> !compatible ? Core.bundle.get("arsenal.hull-too-light-short") : switch(WeaponResearch.status(player.team(), donor, index)) {
                     case unitLocked -> Core.bundle.get("arsenal.research-unit-first");
                     case noRecipe -> Core.bundle.get("arsenal.no-material-recipe-short");
-                    case locked -> Core.bundle.get("arsenal.buy");
-                    case researching, unlocked -> "";
+                    case locked, researching, unlocked -> "";
                 }).fontScale(detailScale).color(compatible ? Color.lightGray : Pal.remove).wrap()
                     .labelAlign(Align.center).growX().padTop(3f);
                 glyph.update(() -> {
@@ -682,44 +706,31 @@ public class UnitCustomDialog extends BaseDialog {
                     glyph.setDrawable(!compatible ? Icon.lock : switch(state) {
                         case unitLocked, noRecipe, locked -> Icon.lock;
                         case researching -> Icon.hammerSmall;
-                        case unlocked -> Icon.rightOpenSmall;
+                        case unlocked -> expandedWeapon == index ? Icon.downOpenSmall : Icon.rightOpenSmall;
                     });
                 });
-            }).width(narrow ? 80f : 98f).padRight(6f);
+            }).width(narrow ? 60f : 98f).padRight(6f);
             button.name = "arsenal-weapon-" + index;
             button.clicked(() -> {
-                if(!compatible) {
-                    ui.showInfoToast(Core.bundle.get("arsenal.hull-too-light"), 3f);
+                if(Refit.sandbox()) {
+                    stageWeapon(donor, index);
                     return;
                 }
-                var status = WeaponResearch.status(player.team(), donor, index);
-                if(status == WeaponResearch.Status.locked) {
-                    showPurchase(donor, index);
-                    return;
+                float scroll = weaponScroll.getScrollY();
+                expandedWeapon = expandedWeapon == index ? -1 : index;
+                rebuildWeapons();
+                weaponScroll.validate();
+                weaponScroll.setScrollYForce(scroll);
+                var details = weapons.find("arsenal-weapon-details");
+                if(details != null && details.getHeight() > 0f) {
+                    float focusHeight = Math.min(details.getHeight(), weaponScroll.getHeight() * 0.75f);
+                    weaponScroll.scrollTo(0f, details.y + details.getHeight() - focusHeight, details.getWidth(), focusHeight);
                 }
-                if(status == WeaponResearch.Status.unitLocked || status == WeaponResearch.Status.noRecipe) {
-                    ui.showInfoToast(Core.bundle.get(status == WeaponResearch.Status.noRecipe
-                        ? "arsenal.no-material-recipe" : "arsenal.unit-locked"), 3f);
-                    return;
-                }
-                if(status == WeaponResearch.Status.researching) return;
-                if(!placing && selection.isEmpty()) return;
-                selectedWeapon = index;
-                if(placing) {
-                    if(narrow) showPage(false);
-                    return;
-                }
-                draftHistory.get(unit.type, Seq::new).add(new IntMap<>(edits));
-                for(var slots = selection.iterator(); slots.hasNext;) {
-                    int slot = slots.next();
-                    edits.put(slot, new Refit.Replacement(slot, source, index));
-                }
-                updateEdits();
-                reveal(mountList, -1f);
             });
-            weapons.add(button).growX().minHeight(Refit.sandbox() ? 64f : 83f)
+            weapons.add(button).growX().minWidth(0f).minHeight(Refit.sandbox() ? 64f : 83f)
                 .pad(0f, 3f, 2f, 3f).row();
-            boolean researching = compatible && WeaponResearch.status(player.team(), donor, index) == WeaponResearch.Status.researching;
+            boolean expanded = !Refit.sandbox() && expandedWeapon == index;
+            boolean researching = !expanded && WeaponResearch.status(player.team(), donor, index) == WeaponResearch.Status.researching;
             Bar progress = new Bar(
                 () -> Core.bundle.format("arsenal.researching", Mathf.floor(WeaponResearch.progress(player.team(), donor, index) * 100f)),
                 () -> Pal.ammo,
@@ -731,9 +742,15 @@ public class UnitCustomDialog extends BaseDialog {
             var progressRow = weapons.add(progressPanel).growX().height(researching ? 24f : 0f)
                 .pad(0f, 4f, 5f, 4f);
             progressRow.row();
+            if(expanded) {
+                var details = new WeaponDetails(unit.type, donor, index, compatible, selection::isEmpty,
+                    () -> stageWeapon(donor, index));
+                weapons.add(details).growX().minWidth(0f).pad(0f, 4f, 6f, 4f).row();
+                reveal(details, 0f, -5f, 0f);
+            }
             button.update(() -> {
-                button.setChecked(selectedWeapon == index);
-                boolean active = compatible && WeaponResearch.status(player.team(), donor, index) == WeaponResearch.Status.researching;
+                button.setChecked(selectedWeapon == index || expandedWeapon == index);
+                boolean active = !expanded && WeaponResearch.status(player.team(), donor, index) == WeaponResearch.Status.researching;
                 if(progressPanel.visible != active) {
                     if(active) {
                         progress.snap();
@@ -748,50 +765,24 @@ public class UnitCustomDialog extends BaseDialog {
         if(weapons.getChildren().isEmpty()) weapons.add("@arsenal.no-weapons").color(Color.lightGray).pad(5f);
     }
 
-    private void showPurchase(UnitType donor, int index) {
-        BaseDialog dialog = new BaseDialog("@arsenal.buy-weapon");
-        dialog.setFillParent(false);
-        float width = Math.min(404f, Core.scene.getWidth() / Scl.scl(1f) - 48f);
-        Weapon weapon = donor.weapons.get(index);
-        dialog.cont.table(Tex.pane, summary -> {
-            summary.margin(10f);
-            summary.add(new WeaponPortrait(weapon, weapon.flipSprite)).size(50f).padRight(12f);
-            summary.table(copy -> {
-                copy.add(donor.localizedName).color(Pal.accent).left().row();
-                copy.add("@arsenal.team-license").wrap().left().growX();
-            }).growX();
-        }).width(width).row();
-        dialog.cont.add(Core.bundle.format("arsenal.research-time", seconds(RefitEconomy.researchTime(donor, player.team()))))
-            .left().pad(10f, 4f, 6f, 4f).row();
-        var items = RefitEconomy.researchCost(donor, index);
-        int longest = 4;
-        for(ItemStack item : items) longest = Math.max(longest, Integer.toString(item.amount).length());
-        float costWidth = 76f + (longest - 4) * 12f;
-        int costColumns = Math.max(1, (int)(width / (costWidth + 10f)));
-        float costHeight = Math.min(128f, Math.max(34f, Mathf.ceil(items.length / (float)costColumns) * 29f + 3f));
-        dialog.cont.pane(Styles.smallPane, list -> {
-            list.top().left();
-            for(int i = 0; i < items.length; i++) {
-                ItemStack item = items[i];
-                list.table(Styles.black6, cell -> {
-                    cell.image(item.item.uiIcon).size(20f).padRight(4f);
-                    cell.add(Integer.toString(item.amount));
-                }).size(costWidth, 26f).pad(0f, 4f, 3f, 4f).tooltip(item.item.localizedName + " " + item.amount);
-                if((i + 1) % costColumns == 0) list.row();
-            }
-        }).scrollX(false).width(width).height(costHeight).row();
-        dialog.buttons.button("@back", Icon.left, dialog::hide).size(Math.min(135f, width / 2f - 6f), 48f);
-        var buy = dialog.buttons.button("@arsenal.start-research", Icon.ok, () -> {
-            WeaponResearch.request(donor, index);
-            dialog.hide();
-        }).disabled(button -> WeaponResearch.status(player.team(), donor, index) != WeaponResearch.Status.locked)
-            .size(Math.min(183f, width / 2f - 6f), 48f).get();
-        buy.name = "arsenal-buy-confirm";
-        dialog.addCloseListener();
-        showPopup(dialog);
+    private void stageWeapon(UnitType donor, int index) {
+        if(!placing && selection.isEmpty()) return;
+        selectedWeapon = index;
+        if(placing) {
+            if(narrow) showPage(Page.preview);
+            return;
+        }
+        draftHistory.get(unit.type, Seq::new).add(new IntMap<>(edits));
+        for(var slots = selection.iterator(); slots.hasNext;) {
+            int slot = slots.next();
+            edits.put(slot, new Refit.Replacement(slot, donor, index));
+        }
+        updateEdits();
+        if(narrow) showPage(Page.preview);
+        else reveal(mountList, -1f);
     }
 
-    private static String seconds(float ticks) {
+    static String seconds(float ticks) {
         return Strings.autoFixed(ticks / RefitEconomy.ticksPerSecond, 1);
     }
 
@@ -813,6 +804,9 @@ public class UnitCustomDialog extends BaseDialog {
         if(proposal.isEmpty()) return Core.bundle.get(selection.isEmpty() ? "arsenal.select-mount"
             : narrow ? "arsenal.select-weapon-narrow" : "arsenal.select-weapon");
         if(quote == null) return "";
+        if(quote.problem != null && quote.problem.equals("arsenal.insufficient")) {
+            return Core.bundle.format("arsenal.batch-time-insufficient", quote.units, quote.mounts, seconds(quote.duration));
+        }
         if(!canInstall()) return Core.bundle.get(quote.problem, "");
         return Refit.sandbox() ? Core.bundle.format("arsenal.batch-summary", quote.units, quote.mounts)
             : Core.bundle.format("arsenal.batch-time", quote.units, quote.mounts, seconds(quote.duration));
@@ -823,6 +817,7 @@ public class UnitCustomDialog extends BaseDialog {
     }
 
     private void install() {
+        refreshQuote();
         if(canInstall()) {
             Refit.requestBatch(unit.type, targets, proposal, submission());
         }

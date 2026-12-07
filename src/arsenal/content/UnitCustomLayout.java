@@ -13,6 +13,7 @@ import arc.scene.event.ClickListener;
 import arc.scene.event.InputEvent;
 import arc.scene.ui.layout.Scl;
 import arc.struct.FloatSeq;
+import arc.struct.IntSeq;
 import arc.util.Align;
 import arsenal.Refit;
 import mindustry.gen.Unit;
@@ -31,6 +32,7 @@ public class UnitCustomLayout extends Element {
     private WeaponMount[] fittedMounts = new WeaponMount[0];
     private final Vec2 pointer = new Vec2();
     private final FloatSeq badges = new FloatSeq();
+    private final IntSeq badgeMounts = new IntSeq();
 
     public UnitCustomLayout(UnitCustomDialog dialog) {
         this.dialog = dialog;
@@ -38,9 +40,22 @@ public class UnitCustomLayout extends Element {
             @Override
             public void clicked(InputEvent event, float x, float y) {
                 Unit unit = dialog.unit;
-                if(unit == null || !dialog.placing) return;
+                if(unit == null) return;
                 fit(unit);
-                dialog.placeAt((x - centerX) / scale, (y - centerY) / scale);
+                if(dialog.placing) {
+                    if(scale > 0f) dialog.placeAt((x - centerX) / scale, (y - centerY) / scale);
+                    return;
+                }
+                layoutBadges(unit);
+                int closest = -1;
+                float distance = Mathf.sqr(Scl.scl(22f));
+                for(int i = 0; i < badgeMounts.size; i++) {
+                    float next = Mathf.dst2(x, y, badges.get(i * 2), badges.get(i * 2 + 1));
+                    if(next >= distance) continue;
+                    closest = badgeMounts.get(i);
+                    distance = next;
+                }
+                if(closest >= 0) dialog.toggleMount(closest);
             }
         });
     }
@@ -196,8 +211,9 @@ public class UnitCustomLayout extends Element {
         Lines.poly(x + px, y + py, 4, Scl.scl(6f));
     }
 
-    private void drawMounts(Unit unit, float alpha) {
+    private void layoutBadges(Unit unit) {
         badges.clear();
+        badgeMounts.clear();
         float radius = Scl.scl(13f);
         for(int i = 0; i < unit.mounts.length; i++) {
             if(!Refit.isSlot(unit, i)) continue;
@@ -213,6 +229,18 @@ public class UnitCustomLayout extends Element {
                 if(badgeFits(bx, by, radius)) break;
             }
             badges.add(bx, by);
+            badgeMounts.add(i);
+        }
+    }
+
+    private void drawMounts(Unit unit, float alpha) {
+        layoutBadges(unit);
+        float radius = Scl.scl(13f);
+        for(int badge = 0; badge < badgeMounts.size; badge++) {
+            int i = badgeMounts.get(badge);
+            Weapon mount = unit.type.weapons.get(i);
+            float cx = mountX(mount), cy = mountY(mount);
+            float bx = badges.get(badge * 2), by = badges.get(badge * 2 + 1);
             boolean selected = dialog.selected(i), planned = dialog.proposedWeapon(i) != null;
             Color tint = selected || planned ? Pal.accent : Color.lightGray;
             Draw.color(Color.black, 0.86f * alpha);

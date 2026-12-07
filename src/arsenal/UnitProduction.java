@@ -2,7 +2,9 @@ package arsenal;
 
 import arc.struct.ObjectMap;
 import arc.struct.ObjectSet;
+import arc.struct.Seq;
 import arc.util.Log;
+import mindustry.ctype.UnlockableContent;
 import mindustry.type.Item;
 import mindustry.type.ItemStack;
 import mindustry.type.PayloadStack;
@@ -12,6 +14,7 @@ import mindustry.world.blocks.units.Reconstructor;
 import mindustry.world.blocks.units.UnitAssembler;
 import mindustry.world.blocks.units.UnitFactory;
 import mindustry.world.consumers.ConsumeItems;
+import mindustry.world.consumers.ConsumePayloads;
 import mindustry.world.meta.BuildVisibility;
 
 import java.util.Arrays;
@@ -23,17 +26,23 @@ import static mindustry.Vars.content;
 final class UnitProduction {
     private static final int maxRecipeItemAmount = 8_000_000;
     private static final ObjectMap<UnitType, Recipe> recipes = new ObjectMap<>();
+    private static final ObjectMap<Block, Recipe> payloadRecipes = new ObjectMap<>();
+    private static final ObjectMap<UnlockableContent, ProductionCost> costs = new ObjectMap<>();
     private static final ObjectMap<UnitType, Profile> profiles = new ObjectMap<>();
     private static final ObjectMap<Class<?>, Boolean> customRequirements = new ObjectMap<>();
-    private static final ObjectSet<UnitType> visiting = new ObjectSet<>();
+    private static final ObjectSet<UnlockableContent> visiting = new ObjectSet<>();
+    private static final ObjectSet<UnlockableContent> unresolved = new ObjectSet<>();
     private static boolean indexed;
 
     private UnitProduction() {}
 
     static void clear() {
         recipes.clear();
+        payloadRecipes.clear();
+        costs.clear();
         profiles.clear();
         visiting.clear();
+        unresolved.clear();
         indexed = false;
     }
 
@@ -49,29 +58,29 @@ final class UnitProduction {
         for(Block block : content.blocks()) {
             if(block.buildVisibility == BuildVisibility.sandboxOnly) continue;
             if(block instanceof Reconstructor upgrade) {
-                var consumer = upgrade.findConsumer(cons -> cons instanceof ConsumeItems);
-                ItemStack[] items = consumer instanceof ConsumeItems materials ? materials.items : ItemStack.empty;
                 for(UnitType[] pair : upgrade.upgrades) {
                     if(pair != null && pair.length >= 2) {
-                        register(recipes, pair[1], items, pair[0], upgrade.constructTime);
+                        register(recipes, pair[1], recipe(block, null, pair[0], null, upgrade.constructTime));
                     }
                 }
             } else if(block instanceof UnitFactory factory) {
-                for(var plan : factory.plans) register(factories, plan.unit, plan.requirements, null, plan.time);
+                for(var plan : factory.plans) {
+                    register(factories, plan.unit, recipe(block, plan.requirements, null, null, plan.time));
+                }
             } else if(block instanceof UnitAssembler assembler) {
                 for(var plan : assembler.plans) {
-                    if(plan.unit != null && plan.requirements != null && plan.requirements.any()) {
-                        assemblers.get(plan.unit, () -> new Recipe(null, null, plan.requirements, plan.time));
-                    }
+                    register(assemblers, plan.unit, recipe(block, plan.itemReq, null, plan.requirements, plan.time));
                 }
             } else if(block.isModded()) {
-                custom.read(block, (unit, items, previous, time) -> register(modUpgrades, unit, items, previous, time),
-                    (unit, items, previous, time) -> register(modProduction, unit, items, previous, time));
+                custom.read(block, (unit, items, previous, payloads, time) -> register(
+                    previous == null ? modProduction : modUpgrades, unit, recipe(block, items, previous, payloads, time)),
+                    (output, count, items, payloads, time) ->
+                        register(payloadRecipes, output, recipe(block, items, null, payloads, time, count)));
             }
         }
 
-        // Prefer upgrades, then direct factory and mod recipes, then assemblers.
-        for(var group : List.of(modUpgrades, factories, modProduction, assemblers)) {
+        // Prefer explicit upgrade and assembler plans over alternate item-only mod recipes.
+        for(var group : List.of(modUpgrades, factories, assemblers, modProduction)) {
             for(var entry : group) if(!recipes.containsKey(entry.key)) recipes.put(entry.key, entry.value);
         }
         for(UnitType unit : content.units()) {
@@ -86,48 +95,77 @@ final class UnitProduction {
         indexIfNeeded();
         Profile cached = profiles.get(unit);
         if(cached != null) return cached;
-        if(!visiting.add(unit)) return new Profile(unit, ItemStack.empty, fallbackTime(unit));
+        ProductionCost cost = productionCost(unit);
+        float time = cost == null ? 0f : cost.time;
+        var result = new Profile(unit, cost == null ? ItemStack.empty : sortedMaterials(cost.materials),
+            Float.isFinite(time) && time > 0f ? time : fallbackTime(unit));
+        profiles.put(unit, result);
+        return result;
+    }
+
+    private static ProductionCost productionCost(UnlockableContent part) {
+        ProductionCost cached = costs.get(part);
+        if(cached != null) return cached;
+        if(unresolved.contains(part) || !visiting.add(part)) return null;
         try {
-            Recipe recipe = recipes.get(unit);
-            Profile result = recipe == null
-                ? new Profile(unit, ItemStack.empty, fallbackTime(unit))
-                : expand(unit, recipe);
-            profiles.put(unit, result);
+            Recipe recipe = part instanceof UnitType unit ? recipes.get(unit) : payloadRecipes.get((Block)part);
+            if(recipe == null && part instanceof Block block && hasMaterials(block.requirements)) {
+                recipe = new Recipe(block.requirements, null, null, Math.max(0f, block.buildTime), 1);
+            }
+            ProductionCost result = recipe == null ? null : expand(recipe);
+            if(result == null) unresolved.add(part);
+            else costs.put(part, result);
             return result;
         } finally {
-            visiting.remove(unit);
+            visiting.remove(part);
         }
     }
 
-    private static Profile expand(UnitType unit, Recipe recipe) {
+    private static ProductionCost expand(Recipe recipe) {
         var materials = new ObjectMap<Item, Double>();
         float time = recipe.time;
-        addMaterials(materials, recipe.items, 1);
+        addMaterials(materials, recipe.items);
         if(recipe.previous != null) {
-            Profile base = profile(recipe.previous);
-            addMaterials(materials, base.materials, 1);
-            time += base.time;
+            ProductionCost previous = productionCost(recipe.previous);
+            if(previous == null) return null;
+            addMaterials(materials, previous.materials, 1);
+            time += previous.time;
         }
         if(recipe.payloads != null) {
             for(PayloadStack payload : recipe.payloads) {
-                if(payload.amount <= 0) continue;
-                if(payload.item instanceof UnitType child) {
-                    Profile component = profile(child);
-                    addMaterials(materials, component.materials, payload.amount);
-                    time += component.time * payload.amount;
-                } else if(payload.item instanceof Block block) {
-                    addMaterials(materials, block.requirements, payload.amount);
-                    time += Math.max(0f, block.buildTime) * payload.amount;
-                }
+                if(payload == null || payload.amount <= 0) continue;
+                if(!(payload.item instanceof UnitType || payload.item instanceof Block)) return null;
+                ProductionCost component = productionCost(payload.item);
+                if(component == null) return null;
+                addMaterials(materials, component.materials, payload.amount);
+                time += component.time * payload.amount;
             }
         }
-        return new Profile(unit, sortedMaterials(materials),
-            Float.isFinite(time) && time > 0f ? time : fallbackTime(unit));
+        if(recipe.count != 1) {
+            for(var entry : materials) materials.put(entry.key, entry.value / recipe.count);
+        }
+        return new ProductionCost(materials, time / recipe.count);
     }
 
-    private static void register(ObjectMap<UnitType, Recipe> target, UnitType output, ItemStack[] items, UnitType previous, float time) {
-        if(output == null || (previous == null && !hasMaterials(items))) return;
-        target.get(output, () -> new Recipe(items, previous, null, time));
+    private static Recipe recipe(Block block, ItemStack[] items, UnitType previous, Seq<PayloadStack> payloads, float time) {
+        return recipe(block, items, previous, payloads, time, 1);
+    }
+
+    private static Recipe recipe(Block block, ItemStack[] items, UnitType previous, Seq<PayloadStack> payloads, float time, int count) {
+        var materials = new Seq<ItemStack>();
+        if(items != null) materials.addAll(items);
+        var parts = new Seq<PayloadStack>();
+        if(payloads != null) parts.addAll(payloads);
+        for(var consumer : block.nonOptionalConsumers) {
+            if(consumer instanceof ConsumeItems fixed && fixed.items != items) materials.addAll(fixed.items);
+            if(consumer instanceof ConsumePayloads fixed && fixed.payloads != payloads) parts.addAll(fixed.payloads);
+        }
+        return new Recipe(materials.toArray(ItemStack.class), previous, parts, time, count);
+    }
+
+    private static <T> void register(ObjectMap<T, Recipe> target, T output, Recipe recipe) {
+        if(output == null || (recipe.previous == null && !hasMaterials(recipe.items) && !recipe.hasPayloads())) return;
+        target.get(output, () -> recipe);
     }
 
     private static Recipe declaredRecipe(UnitType unit) {
@@ -143,7 +181,7 @@ final class UnitProduction {
         float[] time = {0f};
         try {
             ItemStack[] items = unit.getRequirements(previous, time);
-            return previous[0] != null || hasMaterials(items) ? new Recipe(items, previous[0], null, time[0]) : null;
+            return previous[0] != null || hasMaterials(items) ? new Recipe(items, previous[0], null, time[0], 1) : null;
         } catch(RuntimeException | LinkageError error) {
             Log.warn("Unit Arsenal could not read production requirements for @: @", unit.name, error.toString());
             return null;
@@ -160,13 +198,17 @@ final class UnitProduction {
         return (float)Math.sqrt(Math.max(1f, unit.health)) * RefitEconomy.ticksPerSecond;
     }
 
-    private static void addMaterials(ObjectMap<Item, Double> bill, ItemStack[] items, int count) {
+    private static void addMaterials(ObjectMap<Item, Double> bill, ItemStack[] items) {
         if(items == null) return;
         for(ItemStack stack : items) {
             if(isIngredient(stack)) {
-                bill.put(stack.item, bill.get(stack.item, 0.0) + (double)stack.amount * count);
+                bill.put(stack.item, bill.get(stack.item, 0.0) + stack.amount);
             }
         }
+    }
+
+    private static void addMaterials(ObjectMap<Item, Double> bill, ObjectMap<Item, Double> items, int count) {
+        for(var entry : items) bill.put(entry.key, bill.get(entry.key, 0.0) + entry.value * count);
     }
 
     private static boolean isIngredient(ItemStack stack) {
@@ -177,23 +219,40 @@ final class UnitProduction {
         ItemStack[] result = new ItemStack[materials.size];
         int index = 0;
         for(var entry : materials) {
-            result[index++] = new ItemStack(entry.key, (int)Math.min(maxRecipeItemAmount, entry.value));
+            int amount = (int)Math.min(maxRecipeItemAmount, Math.max(1, Math.ceil(entry.value - 1e-8)));
+            result[index++] = new ItemStack(entry.key, amount);
         }
         Arrays.sort(result, (a, b) -> Integer.compare(a.item.id, b.item.id));
         return result;
     }
 
+    private static final class ProductionCost {
+        final ObjectMap<Item, Double> materials;
+        final float time;
+
+        ProductionCost(ObjectMap<Item, Double> materials, float time) {
+            this.materials = materials;
+            this.time = time;
+        }
+    }
+
     private static final class Recipe {
         final ItemStack[] items;
         final UnitType previous;
-        final Iterable<PayloadStack> payloads;
+        final Seq<PayloadStack> payloads;
         final float time;
+        final int count;
 
-        Recipe(ItemStack[] items, UnitType previous, Iterable<PayloadStack> payloads, float time) {
+        Recipe(ItemStack[] items, UnitType previous, Seq<PayloadStack> payloads, float time, int count) {
             this.items = items;
             this.previous = previous;
             this.payloads = payloads;
             this.time = time;
+            this.count = count;
+        }
+
+        boolean hasPayloads() {
+            return payloads != null && payloads.contains(stack -> stack != null && stack.item != null && stack.amount > 0);
         }
     }
 

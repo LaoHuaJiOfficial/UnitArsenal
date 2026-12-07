@@ -4,6 +4,7 @@ import arc.struct.ObjectMap;
 import arc.struct.Seq;
 import arc.util.Log;
 import mindustry.type.ItemStack;
+import mindustry.type.PayloadStack;
 import mindustry.type.UnitType;
 import mindustry.world.Block;
 
@@ -15,7 +16,7 @@ import java.util.regex.Pattern;
 
 import static mindustry.Vars.content;
 
-/** Recognizes unit recipes exposed as public data by custom production blocks. */
+/** Recognizes unit and payload recipes exposed as public data by custom production blocks. */
 final class ModUnitRecipes {
     private static final Pattern timeField = Pattern.compile(
         "(?:build|craft|construct|production|spawn|assembly|upgrade|process|recipe|work)?(?:time|duration|ticks)");
@@ -23,24 +24,29 @@ final class ModUnitRecipes {
 
     @FunctionalInterface
     interface Sink {
-        void add(UnitType output, ItemStack[] items, UnitType previous, float time);
+        void add(UnitType output, ItemStack[] items, UnitType previous, Seq<PayloadStack> payloads, float time);
     }
 
-    void read(Block block, Sink upgrades, Sink production) {
+    @FunctionalInterface
+    interface PayloadSink {
+        void add(Block output, int count, ItemStack[] items, Seq<PayloadStack> payloads, float time);
+    }
+
+    void read(Block block, Sink recipes, PayloadSink payloadRecipes) {
         for(Field field : fieldsOf(block.getClass())) {
             if(field.getDeclaringClass() == Block.class || !isContainer(field.getType())) continue;
             try {
                 Object table = field.get(block);
                 if(table instanceof ObjectMap<?, ?> map) {
                     float time = time(block, false);
-                    for(var entry : map) readEntry(entry.key, entry.value, time, upgrades, production);
+                    for(var entry : map) readEntry(entry.key, entry.value, time, recipes);
                 } else if(table instanceof Map<?, ?> map) {
                     float time = time(block, false);
-                    for(var entry : map.entrySet()) readEntry(entry.getKey(), entry.getValue(), time, upgrades, production);
+                    for(var entry : map.entrySet()) readEntry(entry.getKey(), entry.getValue(), time, recipes);
                 } else if(table instanceof Iterable<?> rows) {
-                    for(Object row : rows) readPlan(row, production);
+                    for(Object row : rows) readPlan(row, recipes, payloadRecipes);
                 } else if(table instanceof Object[] rows) {
-                    for(Object row : rows) readPlan(row, production);
+                    for(Object row : rows) readPlan(row, recipes, payloadRecipes);
                 }
             } catch(ReflectiveOperationException | LinkageError | RuntimeException error) {
                 Log.warn("Unit Arsenal could not inspect @.@: @", block.name, field.getName(), error.toString());
@@ -48,7 +54,7 @@ final class ModUnitRecipes {
         }
     }
 
-    private void readPlan(Object plan, Sink production) throws IllegalAccessException {
+    private void readPlan(Object plan, Sink production, PayloadSink payloadRecipes) throws IllegalAccessException {
         if(plan == null || !isDescriptor(plan.getClass())) return;
         UnitType output = null;
         for(Field field : fieldsOf(plan.getClass())) {
@@ -56,42 +62,71 @@ final class ModUnitRecipes {
             if(output != null && output != unit) return;
             output = unit;
         }
-        if(!registered(output)) return;
         float time = time(plan, true);
         if(time <= 0f) return;
-        ItemStack[] items = ingredients(plan, true);
-        if(items != null) production.add(output, items, null, time);
+        if(output == null) {
+            readPayloadPlan(plan, time, payloadRecipes);
+            return;
+        }
+        if(!registered(output)) return;
+        ItemStack[] items = ingredients(plan, true, ItemStack.class).toArray(ItemStack.class);
+        Seq<PayloadStack> payloads = ingredients(plan, true, PayloadStack.class);
+        if(items.length > 0 || payloads.any()) production.add(output, items, null, payloads, time);
     }
 
-    private static void readEntry(Object key, Object value, float time, Sink upgrades, Sink production) {
-        if(time <= 0f) return;
-        if(key instanceof UnitType[] pair && pair.length == 2 && registered(pair[0]) && registered(pair[1]) && pair[0] != pair[1]) {
-            ItemStack[] items = stacks(value);
-            if(items != null) upgrades.add(pair[1], items, pair[0], time);
-        } else if(key instanceof UnitType unit && registered(unit)) {
-            ItemStack[] items = stacks(value);
-            if(items != null && items.length > 0) production.add(unit, items, null, time);
+    private void readPayloadPlan(Object plan, float time, PayloadSink recipes) throws IllegalAccessException {
+        for(Field field : fieldsOf(plan.getClass())) {
+            String name = field.getName().toLowerCase(Locale.ROOT);
+            if(!isContainer(field.getType()) || !isOutput(name) || name.contains("byproduct")) continue;
+            var outputs = stacks(field.get(plan), PayloadStack.class);
+            if(outputs.size != 1 || !(outputs.first().item instanceof Block output)
+                || content.block(output.name) != output || outputs.first().amount <= 0) continue;
+            var items = ingredients(plan, true, ItemStack.class);
+            var payloads = ingredients(plan, true, PayloadStack.class);
+            if(items.isEmpty() && payloads.isEmpty()) continue;
+            recipes.add(output, outputs.first().amount, items.toArray(ItemStack.class), payloads, time);
         }
     }
 
-    private ItemStack[] ingredients(Object data, boolean allowNested) throws IllegalAccessException {
-        ItemStack[] match = null;
+    private void readEntry(Object key, Object value, float time, Sink recipes) throws IllegalAccessException {
+        if(time <= 0f) return;
+        UnitType output, previous = null;
+        if(key instanceof UnitType[] pair && pair.length == 2 && registered(pair[0]) && registered(pair[1]) && pair[0] != pair[1]) {
+            previous = pair[0];
+            output = pair[1];
+        } else if(key instanceof UnitType unit && registered(unit)) {
+            output = unit;
+        } else {
+            return;
+        }
+        if(value == null) return;
+        var items = ingredients(value, true, ItemStack.class);
+        var payloads = ingredients(value, true, PayloadStack.class);
+        if(items.any() || payloads.any() || (previous != null && value instanceof ItemStack[])) {
+            recipes.add(output, items.toArray(ItemStack.class), previous, payloads, time);
+        }
+    }
+
+    private <T> Seq<T> ingredients(Object data, boolean allowNested, Class<T> ingredientType) throws IllegalAccessException {
+        var direct = stacks(data, ingredientType);
+        if(direct.any() || !isDescriptor(data.getClass())) return direct;
+        Seq<T> match = null;
         for(Field field : fieldsOf(data.getClass())) {
             String name = field.getName().toLowerCase(Locale.ROOT);
-            if(name.contains("output") || name.contains("result") || name.contains("byproduct")) continue;
+            if(isOutput(name)) continue;
             Class<?> type = field.getType();
-            ItemStack[] items = null;
+            Seq<T> items = null;
             if(isContainer(type)) {
-                items = stacks(field.get(data));
+                items = stacks(field.get(data), ingredientType);
             } else if(allowNested && isDescriptor(type)) {
                 Object nested = field.get(data);
-                if(nested != null) items = ingredients(nested, false);
+                if(nested != null) items = ingredients(nested, false, ingredientType);
             }
-            if(items == null || items.length == 0) continue;
-            if(match != null) return null;
+            if(items == null || items.isEmpty()) continue;
+            if(match != null) return new Seq<>();
             match = items;
         }
-        return match;
+        return match == null ? new Seq<>() : match;
     }
 
     private float time(Object data, boolean allowUnnamed) throws IllegalAccessException {
@@ -126,21 +161,29 @@ final class ModUnitRecipes {
         });
     }
 
-    private static ItemStack[] stacks(Object value) {
-        if(value instanceof ItemStack[] items) return items;
-        if(!(value instanceof Iterable<?> sequence)) return null;
-        Seq<ItemStack> items = null;
+    private static <T> Seq<T> stacks(Object value, Class<T> ingredientType) {
+        var items = new Seq<T>();
+        Iterable<?> sequence;
+        if(value instanceof Object[] array) sequence = java.util.Arrays.asList(array);
+        else if(value instanceof Iterable<?> iterable) sequence = iterable;
+        else return items;
         for(Object element : sequence) {
-            if(!(element instanceof ItemStack item)) return null;
-            if(items == null) items = new Seq<>();
-            items.add(item);
+            if(!ingredientType.isInstance(element)) {
+                items.clear();
+                break;
+            }
+            items.add(ingredientType.cast(element));
         }
-        return items == null ? null : items.toArray(ItemStack.class);
+        return items;
     }
 
     private static boolean registered(UnitType unit) {
         // Saved numeric IDs can be remapped while a world is loading.
         return unit != null && content.unit(unit.name) == unit;
+    }
+
+    private static boolean isOutput(String name) {
+        return name.contains("output") || name.contains("result") || name.contains("byproduct");
     }
 
     private static boolean isContainer(Class<?> type) {
